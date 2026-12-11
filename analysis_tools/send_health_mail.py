@@ -198,7 +198,8 @@ DOWNSCALE_QUALITY = 85
 PICTURES = (".png", ".jpg", ".jpeg")
 DATA_MAX_BYTES = 10_000_000
 MIME_TYPES = {".png": ("image", "png"), ".jpg": ("image", "jpeg"), ".jpeg": ("image", "jpeg"),
-              ".tif": ("image", "tiff"), ".tiff": ("image", "tiff")}
+              ".tif": ("image", "tiff"), ".tiff": ("image", "tiff"),
+              ".kmz": ("application", "vnd.google-earth.kmz")}   # Google Earth opens it
 
 
 def mime_type(name: str):

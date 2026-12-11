@@ -206,6 +206,7 @@ class TestAttachments(unittest.TestCase):
         self.assertEqual(shm.mime_type("a.jpg"), ("image", "jpeg"))
         self.assertEqual(shm.mime_type("a.png"), ("image", "png"))
         self.assertEqual(shm.mime_type("a.asc"), ("application", "octet-stream"))
+        self.assertEqual(shm.mime_type("a.kmz"), ("application", "vnd.google-earth.kmz"))
 
     def test_the_daily_email_attaches_the_7day_geotiff(self) -> None:
         text = (ROOT / "station_health_mail.sh").read_text()
@@ -213,6 +214,11 @@ class TestAttachments(unittest.TestCase):
         # the picture of the same DEM: the plain north-up map (dem_map.py), not the diagnostic page
         self.assertIn('--attach "/mnt/I2Rgus_Data/waterline/dem_intertidal_7day_map.png"', text)
         self.assertNotIn("dem_intertidal_7day_dem.png", text)
+        # the same DEM over an aerial photo, and as a Google Earth file (waterline dem_aerial.py)
+        self.assertIn('--attach "/mnt/I2Rgus_Data/waterline/dem_intertidal_7day_dem_aerial.png"', text)
+        self.assertIn('--attach "/mnt/I2Rgus_Data/waterline/dem_intertidal_7day_dem.kmz"', text)
+        # the GeoTIFF stays the last attachment
+        self.assertLess(text.index("dem_intertidal_7day_dem.kmz"), text.index("dem_intertidal_7day_dem.tif"))
 
 
 if __name__ == "__main__":

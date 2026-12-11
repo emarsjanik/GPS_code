@@ -124,6 +124,9 @@ for attempt in $(seq 1 "$MAIL_ATTEMPTS"); do
     # and this retry loop are unchanged. The last attachment is the same
     # 7-day DEM as a GeoTIFF (UTM 19N, NAVD88 heights; the waterline
     # cron's dem_geotiff), sent as it is for GIS use, never downscaled.
+    # Before it, the same DEM over an aerial photo (dem_aerial.py's page)
+    # and as a Google Earth file (.kmz); both are made by the waterline
+    # cron, and a missing one is only noted in the email.
     PLOTS_DIR="$PROJECT_DIR/products/refl_code/Files/$STATION_CODE"
     printf '%s\n' "$BODY" | python3 "$PROJECT_DIR/analysis_tools/send_health_mail.py" \
         --subject "$SUBJECT" \
@@ -133,6 +136,8 @@ for attempt in $(seq 1 "$MAIL_ATTEMPTS"); do
         --attach "/mnt/I2Rgus_Data/waterline/elevation_map_c1_7day.png" \
         --attach "/mnt/I2Rgus_Data/waterline/elevation_map_c2_7day.png" \
         --attach "/mnt/I2Rgus_Data/waterline/dem_intertidal_7day_map.png" \
+        --attach "/mnt/I2Rgus_Data/waterline/dem_intertidal_7day_dem_aerial.png" \
+        --attach "/mnt/I2Rgus_Data/waterline/dem_intertidal_7day_dem.kmz" \
         --attach "/mnt/I2Rgus_Data/waterline/dem_intertidal_7day_dem.tif"
     mail_exit=$?
 
