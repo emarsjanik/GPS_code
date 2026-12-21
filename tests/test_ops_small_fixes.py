@@ -16,6 +16,13 @@ Tests for the small operational fixes from the GPS_code review:
        against UTC-named files; clean_processing_queue.py said files
        were named by local date and accepted the next day's results.
 
+  Prune month folders: prune_local_rinex.sh looked for each archive
+       only at the flat key rinex/<file>, but s3SyncRinex.sh uploads to
+       rinex/<monthname><YYYY>/<file>, so nothing was ever pruned. It
+       now looks in the month folder first, then at the flat key, and
+       download-verifies at most --max-verify archives (default 5) per
+       run, oldest first.
+
 No network, gnssrefl or S3 is needed: NWIS answers are canned, and the
 shell scripts run with a stand-in `date` (and aws) on PATH.
 
@@ -441,6 +448,267 @@ class TestPruneLocalRinexUtcDays(ShellDatesTestCase):
                 self.assertEqual(self.kept(2, now, tz),
                                  ["station_20261019", "station_20261020", "station_20261021",
                                   "station_20261022"])
+
+
+# A stand-in for the aws CLI. Objects are plain files under
+# $FAKE_S3/<bucket>/<key>; every call is appended to $FAKE_S3_LOG so a
+# test can see exactly what was asked of S3. Only the two calls
+# prune_local_rinex.sh makes are understood.
+FAKE_AWS = r"""#!/bin/bash
+echo "$*" >> "$FAKE_S3_LOG"
+if [ "$1 $2" = "s3api head-object" ]; then
+  shift 2; bucket=""; key=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --bucket) bucket="$2"; shift 2 ;;
+      --key) key="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  if [ -f "$FAKE_S3/$bucket/$key" ]; then
+    stat -c%s "$FAKE_S3/$bucket/$key"; exit 0
+  fi
+  echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2
+  exit 254
+fi
+if [ "$1 $2" = "s3 cp" ]; then
+  src="$FAKE_S3/${3#s3://}"
+  if [ -f "$src" ]; then cp "$src" "$4"; exit $?; fi
+  echo "fatal error: An error occurred (404) when calling the HeadObject operation" >&2
+  exit 1
+fi
+echo "fake aws: unexpected call: $*" >&2
+exit 2
+"""
+
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august",
+          "september", "october", "november", "december"]
+
+
+class TestPruneLocalRinexMonthFoldersAndCap(ShellDatesTestCase):
+    """prune_local_rinex.sh against a fake S3 laid out as s3SyncRinex.sh
+    leaves it: month folders, plus flat keys from older uploads."""
+
+    # With --keep-days 30 the oldest day kept is 2026-11-21.
+    NOW = "2026-12-21 05:30 UTC"
+    PREFIX = "cameras/test/GPS/rinex"
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.proj / "maintenance" / "prune_local_rinex.sh").write_text(
+            (ROOT / "maintenance" / "prune_local_rinex.sh").read_text())
+        aws = self.bin / "aws"
+        aws.write_text(FAKE_AWS)
+        aws.chmod(0o755)
+        (self.proj / "archive.conf").write_text(
+            f'S3_BASE="s3://bucket/cameras/test/GPS"\nSTATION_CODE="abcd"\nAWS_CLI="{aws}"\n')
+        self.s3 = self.tmp / "s3"
+        (self.s3 / "bucket").mkdir(parents=True)
+        self.log = self.tmp / "aws.log"
+        self.log.write_text("")
+        self.sync = self.tmp / "s3SyncRinex.sh"
+        self.sync.write_text('"$AWS" s3 cp "$path" "$dest" --quiet\n')
+        self.env = {"SYNC_SCRIPT": str(self.sync), "FAKE_S3": str(self.s3),
+                    "FAKE_S3_LOG": str(self.log)}
+
+    # -- helpers --------------------------------------------------
+
+    @staticmethod
+    def content(day: str) -> bytes:
+        return f"rinex archive for {day}\n".encode() * 50
+
+    def local(self, day: str, prefix: str = "station_") -> str:
+        name = f"{prefix}{day}.tar.gz"
+        (self.proj / "rinex" / name).write_bytes(self.content(day))
+        return name
+
+    def key(self, name: str, where: str = "month") -> str:
+        if where == "flat":
+            return f"{self.PREFIX}/{name}"
+        day = name.split("_")[-1][:8]
+        return f"{self.PREFIX}/{MONTHS[int(day[4:6]) - 1]}{day[:4]}/{name}"
+
+    def upload(self, name: str, where: str = "month", data: bytes | None = None) -> str:
+        key = self.key(name, where)
+        obj = self.s3 / "bucket" / key
+        obj.parent.mkdir(parents=True, exist_ok=True)
+        obj.write_bytes((self.proj / "rinex" / name).read_bytes() if data is None else data)
+        return f"s3://bucket/{key}"
+
+    def prune(self, *args: str) -> subprocess.CompletedProcess:
+        r = self.run_script("prune_local_rinex.sh", "--keep-days", "30", *args,
+                            now=self.NOW, tz="UTC", extra_env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def left(self) -> list[str]:
+        return sorted(p.name for p in (self.proj / "rinex").iterdir())
+
+    def calls(self) -> list[str]:
+        return self.log.read_text().splitlines()
+
+    def lines(self, r: subprocess.CompletedProcess, tag: str) -> list[str]:
+        return [line.strip()[len(tag):].split()[0] for line in r.stdout.splitlines()
+                if line.strip().startswith(tag)]
+
+    # -- where it looks ---------------------------------------------
+
+    def test_copy_in_its_month_folder_is_verified_and_pruned(self) -> None:
+        name = self.local("20261015")
+        uri = self.upload(name)
+        r = self.prune("--execute")
+        self.assertEqual(self.left(), [])
+        self.assertIn(f"[verifying] {name} against {uri} ... verified (", r.stdout)
+        self.assertIn("Pruned locally: 1", r.stdout)
+        # found at the month key: the flat key is never asked about
+        calls = self.calls()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(calls[0], f"s3api head-object --bucket bucket --key {self.key(name)} "
+                                   "--query ContentLength --output text")
+        self.assertTrue(calls[1].startswith(f"s3 cp {uri} "), calls[1])
+
+    def test_copy_only_at_the_old_flat_key_is_still_pruned(self) -> None:
+        name = self.local("20260801")
+        uri = self.upload(name, "flat")
+        r = self.prune("--execute")
+        self.assertEqual(self.left(), [])
+        self.assertIn(f"[verifying] {name} against {uri} ... verified (", r.stdout)
+        heads = [c.split("--key ")[1].split()[0] for c in self.calls() if "head-object" in c]
+        self.assertEqual(heads, [self.key(name), self.key(name, "flat")])
+        self.assertIn(f"s3 cp {uri} ", "\n".join(self.calls()))
+
+    def test_partial_month_copy_falls_back_to_a_complete_flat_copy(self) -> None:
+        name = self.local("20260905")
+        self.upload(name, "month", data=self.content("20260905")[:100])
+        uri = self.upload(name, "flat")
+        r = self.prune("--execute")
+        self.assertEqual(self.left(), [])
+        self.assertIn(f"against {uri} ... verified (", r.stdout)
+
+    def test_in_neither_place_is_kept_and_counted_as_not_in_s3(self) -> None:
+        name = self.local("20261015")
+        r = self.prune("--execute")
+        self.assertEqual(self.left(), [name])
+        self.assertIn(f"[KEEP] {name} -- NOT found in S3 (looked for october2026/{name} "
+                      f"or {name}). Not pruned.", r.stdout)
+        self.assertIn("NOT pruned (not found in S3): 1", r.stdout)
+        self.assertIn("Pruned locally: 0", r.stdout)
+        self.assertFalse([c for c in self.calls() if c.startswith("s3 cp")])
+
+    def test_wrong_size_everywhere_is_kept(self) -> None:
+        name = self.local("20261015")
+        self.upload(name, "month", data=b"short")
+        r = self.prune("--execute")
+        self.assertEqual(self.left(), [name])
+        self.assertIn(f"[KEEP] {name} -- size mismatch (local {len(self.content('20261015'))}, "
+                      f"S3 5 at october2026/{name}). Not pruned.", r.stdout)
+        self.assertIn("NOT pruned (verification failed): 1", r.stdout)
+        self.assertFalse([c for c in self.calls() if c.startswith("s3 cp")])
+
+    def test_same_size_different_bytes_is_kept(self) -> None:
+        name = self.local("20261015")
+        data = self.content("20261015")
+        self.upload(name, "month", data=b"X" + data[1:])
+        r = self.prune("--execute")
+        self.assertEqual(self.left(), [name])
+        self.assertIn("CHECKSUM MISMATCH -- not pruned", r.stdout)
+        self.assertIn("NOT pruned (verification failed): 1", r.stdout)
+
+    # -- the cap ----------------------------------------------------
+
+    def seven_uploaded(self) -> list[str]:
+        names = [self.local(f"2026100{d}") for d in range(1, 8)]
+        for name in names:
+            self.upload(name)
+        return names
+
+    def test_default_cap_prunes_the_five_oldest_and_defers_the_rest(self) -> None:
+        names = self.seven_uploaded()
+        r = self.prune("--execute")
+        self.assertEqual(self.lines(r, "[verifying]"), names[:5])   # oldest first
+        self.assertEqual(self.left(), names[5:])
+        self.assertEqual(self.lines(r, "[later]"), names[5:])
+        self.assertIn(f"[later] {names[5]} -- verification cap reached (5 this run); "
+                      "a later run checks it", r.stdout)
+        self.assertIn("Pruned locally: 5", r.stdout)
+        self.assertIn("Deferred to a later run (cap of 5 downloads reached): 2", r.stdout)
+        self.assertNotIn("NOT pruned", r.stdout)                  # deferred is not failed
+        log = "\n".join(self.calls())
+        for name in names[5:]:
+            self.assertNotIn(name, log)                            # not even a head-object
+        self.assertEqual(len([c for c in self.calls() if c.startswith("s3 cp")]), 5)
+
+        # the next run takes the two that waited
+        self.log.write_text("")
+        r = self.prune("--execute")
+        self.assertEqual(self.left(), [])
+        self.assertIn("Pruned locally: 2", r.stdout)
+        self.assertNotIn("[later]", r.stdout)
+
+    def test_cap_takes_the_oldest_by_date_not_by_name(self) -> None:
+        newer = self.local("20261009", prefix="aux_")     # sorts first by name
+        older = self.local("20261001")
+        self.upload(newer)
+        self.upload(older)
+        r = self.prune("--execute", "--max-verify", "1")
+        self.assertEqual(self.left(), [newer])
+        self.assertEqual(self.lines(r, "[later]"), [newer])
+
+    def test_max_verify_0_means_no_limit(self) -> None:
+        self.seven_uploaded()
+        r = self.prune("--execute", "--max-verify", "0")
+        self.assertEqual(self.left(), [])
+        self.assertIn("Pruned locally: 7", r.stdout)
+        self.assertNotIn("[later]", r.stdout)
+
+    def test_bad_max_verify_is_refused_before_anything_is_done(self) -> None:
+        names = self.seven_uploaded()
+        for bad in ("-1", "five", ""):
+            with self.subTest(value=bad):
+                r = self.run_script("prune_local_rinex.sh", "--execute", "--max-verify", bad,
+                                    now=self.NOW, tz="UTC", extra_env=self.env)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("--max-verify must be a whole number", r.stdout)
+        self.assertEqual(self.left(), names)
+        self.assertEqual(self.calls(), [])
+
+    # -- dry run, window, existing safety ---------------------------
+
+    def test_dry_run_downloads_nothing_and_says_what_execute_would_check(self) -> None:
+        names = self.seven_uploaded()
+        r = self.prune()
+        self.assertEqual(self.left(), names)
+        self.assertEqual(self.lines(r, "[would prune]"), names)    # no cap on reporting
+        self.assertNotIn("[later]", r.stdout)
+        self.assertFalse([c for c in self.calls() if c.startswith("s3 cp")])
+        self.assertIn("Would prune: 7", r.stdout)
+        self.assertIn("would download-check at most 5 of", r.stdout)
+        self.assertIn("The other 2 would wait for later runs.", r.stdout)
+        self.assertIn(f"(s3://bucket/{self.key(names[0])}); would be checksum-verified",
+                      r.stdout)
+
+    def test_files_inside_the_window_are_kept_and_not_looked_up(self) -> None:
+        old = self.local("20261120")            # the day before the oldest kept day
+        recent = [self.local(d) for d in ("20261121", "20261201", "20261221")]
+        for name in [old, *recent]:
+            self.upload(name)
+        r = self.prune("--execute", "--max-verify", "0")
+        self.assertEqual(self.left(), recent)
+        self.assertEqual(self.lines(r, "[keep]"), recent)
+        self.assertIn("Kept:           3", r.stdout)
+        log = "\n".join(self.calls())
+        for name in recent:
+            self.assertNotIn(name, log)
+
+    def test_still_refuses_when_the_sync_uses_delete(self) -> None:
+        names = self.seven_uploaded()
+        self.sync.write_text("aws s3 sync rinex/ s3://bucket/x/rinex --delete\n")
+        r = self.run_script("prune_local_rinex.sh", "--execute", now=self.NOW, tz="UTC",
+                            extra_env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("REFUSING TO RUN.", r.stdout)
+        self.assertEqual(self.left(), names)
+        self.assertEqual(self.calls(), [])
 
 
 class TestCleanProcessingQueueDayMapping(unittest.TestCase):
