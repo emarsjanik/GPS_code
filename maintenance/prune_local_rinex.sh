@@ -58,6 +58,28 @@
 # the data is spent either way. Size mismatches and archives not in
 # S3 cost only a small head-object request and do not count.
 #
+# ARCHIVES THAT KEEP FAILING
+#
+# An archive whose download check fails (the copy does not match, or
+# the download breaks off) is kept, and it has still used a place
+# under the cap. Taken strictly oldest first, it would be first in
+# line again the next night, and five of them would use up the whole
+# cap every night: nothing newer would ever be pruned, while 0.5 GB
+# a night went on re-downloading the same five. A same-size S3 copy
+# with different bytes does not fix itself, either: s3SyncRinex.sh
+# compares sizes only, so it never re-sends one.
+#
+# So --execute remembers each archive whose download check failed,
+# and how many times in a row, in logs/prune_verify_failed.txt, and
+# later runs take those after all the others: fewest failures first,
+# then oldest first. A one-off failure, such as a dropped connection,
+# is retried as soon as the cap has room, and the ones that keep
+# failing take turns with what is left of it. An archive whose check
+# passes is pruned and drops off the list. Once an archive has failed
+# 3 times in a row it is flagged "[!!]" in the output (and so in
+# logs/archive_rinex.log) for a look by hand. Nothing on the list is
+# ever deleted without passing the same md5 check.
+#
 # WHY S3 MUST NOT USE --delete
 #
 # Once a day is pruned locally, S3 holds the only copy. s3SyncRinex.sh
@@ -114,6 +136,12 @@ AWS_CLI="${AWS_CLI:-/usr/local/bin/aws}"
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RINEX_DIR="$PROJECT_DIR/rinex"
 S3_PREFIX="$S3_BASE/rinex"
+
+# Archives whose download check failed, and how many times in a row
+# (see ARCHIVES THAT KEEP FAILING above), next to archive_rinex.sh's
+# own log; and how many failures in a row get an archive flagged.
+FAILED_LIST="$PROJECT_DIR/logs/prune_verify_failed.txt"
+REPEAT_WARN=3
 AWS="$AWS_CLI"
 
 # Bucket and key prefix for s3api calls:
@@ -190,6 +218,7 @@ failed=0
 not_in_s3=0
 deferred=0
 verify_count=0
+repeat_failed=0
 freed_bytes=0
 
 echo "$_BAR"
@@ -270,6 +299,31 @@ TMPDIR_VERIFY=$(mktemp -d)
 cleanup() { rm -rf "$TMPDIR_VERIFY"; }
 trap cleanup EXIT
 
+# The failure list from earlier runs, one "<failures in a row> <name>"
+# per line. A missing or unreadable list just means no archive is
+# held back; it never lets anything be deleted unchecked.
+declare -A failures=()
+if [ -f "$FAILED_LIST" ]; then
+    while read -r _runs _name; do
+        case "$_runs" in ''|*[!0-9]*) continue ;; esac
+        [ -n "$_name" ] && failures[$_name]=$((10#$_runs))
+    done < "$FAILED_LIST"
+fi
+
+# Called when an archive's download check fails: one more failure in
+# a row for it, flagged for a look by hand once it reaches REPEAT_WARN.
+note_failure() {
+    local runs=$(( ${failures[$1]:-0} + 1 ))
+    failures[$1]=$runs
+    if [ "$runs" -ge "$REPEAT_WARN" ]; then
+        echo "  [!!] $1 has now failed its download check $runs times in a row"
+        echo "       (one check per run). It stays on local disk; check it by hand."
+        echo "       s3SyncRinex.sh compares sizes only, so it never re-sends an"
+        echo "       S3 copy of the right size with different bytes."
+        repeat_failed=$((repeat_failed + 1))
+    fi
+}
+
 # First pass: sort the archives into those kept by the window rules
 # and the candidates old enough to prune.
 candidates=()
@@ -293,13 +347,18 @@ for archive in "$RINEX_DIR"/*.tar.gz; do
         continue
     fi
 
-    candidates+=("$datestr $base")
+    # Sort rank: its download-check failures in a row (0 for most).
+    printf -v rank '%05d' "${failures[$base]:-0}"
+    candidates+=("$rank $datestr $base")
 done
 shopt -u nullglob
 
 # Oldest first, by the date in the name, so that with the
 # --max-verify cap the backlog clears from its oldest end and the
-# deferred archives are always the newest of the candidates.
+# deferred archives are always the newest of the candidates --
+# except that archives whose download check failed on earlier runs
+# go after all the others, fewest failures first, so that they
+# cannot hold the cap night after night (ARCHIVES THAT KEEP FAILING).
 if [ "${#candidates[@]}" -gt 0 ]; then
     mapfile -t candidates < <(printf '%s\n' "${candidates[@]}" | LC_ALL=C sort)
 fi
@@ -307,15 +366,22 @@ fi
 # Second pass: check each candidate against S3 and (with --execute)
 # verify and prune it.
 for entry in "${candidates[@]}"; do
+    entry="${entry#* }"            # drop the sort rank
     datestr="${entry%% *}"
     base="${entry#* }"
     archive="$RINEX_DIR/$base"
+
+    case "${failures[$base]:-0}" in
+        0) note="" ;;
+        1) note=" (its last download check failed)" ;;
+        *) note=" (its last ${failures[$base]} download checks failed)" ;;
+    esac
 
     # The download cap. Once MAX_VERIFY archives have been downloaded
     # this run, the rest are left alone entirely -- no head-object,
     # no download -- for the next run. Deferred is not a failure.
     if $EXECUTE && [ "$MAX_VERIFY" -gt 0 ] && [ "$verify_count" -ge "$MAX_VERIFY" ]; then
-        echo "  [later] $base -- verification cap reached ($MAX_VERIFY this run); a later run checks it"
+        echo "  [later] $base -- verification cap reached ($MAX_VERIFY this run); a later run checks it$note"
         deferred=$((deferred + 1))
         continue
     fi
@@ -361,7 +427,7 @@ for entry in "${candidates[@]}"; do
     s3_uri="s3://$S3_BUCKET_NAME/$s3_key"
 
     if ! $EXECUTE; then
-        echo "  [would prune] $base ($(numfmt --to=iec-i --suffix=B "$local_size" 2>/dev/null || echo "$local_size")) -- present in S3 at matching size ($s3_uri); would be checksum-verified before deletion"
+        echo "  [would prune] $base ($(numfmt --to=iec-i --suffix=B "$local_size" 2>/dev/null || echo "$local_size")) -- present in S3 at matching size ($s3_uri); would be checksum-verified before deletion$note"
         freed_bytes=$((freed_bytes + local_size))
         pruned=$((pruned + 1))
         continue
@@ -378,6 +444,7 @@ for entry in "${candidates[@]}"; do
         echo "FAILED to download from S3 -- not pruned"
         rm -f "$verify_path"
         failed=$((failed + 1))
+        note_failure "$base"
         continue
     fi
 
@@ -390,14 +457,35 @@ for entry in "${candidates[@]}"; do
         echo "        local:  $local_md5"
         echo "        S3:     $remote_md5"
         failed=$((failed + 1))
+        note_failure "$base"
         continue
     fi
 
     rm -f "$archive"
+    failures[$base]=0
     freed_bytes=$((freed_bytes + local_size))
     pruned=$((pruned + 1))
     echo "verified ($local_md5) -- pruned locally"
 done
+
+# Save the failure list for the next run: the archives still here
+# whose last download check failed. Pruned ones drop off it.
+if $EXECUTE; then
+    if mkdir -p "$(dirname "$FAILED_LIST")" 2>/dev/null && {
+            for entry in "${candidates[@]}"; do
+                base="${entry#* }"; base="${base#* }"    # drop the rank and the date
+                if [ "${failures[$base]:-0}" -gt 0 ] && [ -e "$RINEX_DIR/$base" ]; then
+                    echo "${failures[$base]} $base"
+                fi
+            done
+        } 2>/dev/null > "$FAILED_LIST.tmp" && mv -f "$FAILED_LIST.tmp" "$FAILED_LIST"; then
+        :
+    else
+        echo ""
+        echo "  [!!] Could not save $FAILED_LIST: archives whose check failed"
+        echo "       this run will not be moved behind the others next run."
+    fi
+fi
 
 echo ""
 echo "$_BAR"
@@ -417,6 +505,10 @@ if $EXECUTE; then
     fi
     if [ "$deferred" -gt 0 ]; then
         echo "  Deferred to a later run (cap of $MAX_VERIFY downloads reached): $deferred"
+    fi
+    if [ "$repeat_failed" -gt 0 ]; then
+        echo "  Failed their download check $REPEAT_WARN or more times in a row: $repeat_failed"
+        echo "    (see the [!!] lines above: these need a look by hand)"
     fi
     echo "  Local space freed: $human_freed"
 else
@@ -444,7 +536,8 @@ else
         cap_note="--max-verify 0: no limit"
     fi
     echo "  An --execute run would download-check at most $would_check of"
-    echo "  these ($cap_note), oldest first."
+    echo "  these ($cap_note), oldest first, any whose check failed on"
+    echo "  an earlier run last."
     if [ "$would_check" -lt "$pruned" ]; then
         echo "  The other $((pruned - would_check)) would wait for later runs."
     fi

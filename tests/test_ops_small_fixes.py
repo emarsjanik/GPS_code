@@ -21,7 +21,9 @@ Tests for the small operational fixes from the GPS_code review:
        rinex/<monthname><YYYY>/<file>, so nothing was ever pruned. It
        now looks in the month folder first, then at the flat key, and
        download-verifies at most --max-verify archives (default 5) per
-       run, oldest first.
+       run, oldest first. Only downloads count toward that cap, and an
+       archive whose download check failed goes after the others on
+       later runs, so a few bad copies cannot hold the cap every night.
 
 No network, gnssrefl or S3 is needed: NWIS answers are canned, and the
 shell scripts run with a stand-in `date` (and aws) on PATH.
@@ -453,7 +455,8 @@ class TestPruneLocalRinexUtcDays(ShellDatesTestCase):
 # A stand-in for the aws CLI. Objects are plain files under
 # $FAKE_S3/<bucket>/<key>; every call is appended to $FAKE_S3_LOG so a
 # test can see exactly what was asked of S3. Only the two calls
-# prune_local_rinex.sh makes are understood.
+# prune_local_rinex.sh makes are understood. A download of <key> breaks
+# off (as over a dropped cellular link) when <key>.fail exists.
 FAKE_AWS = r"""#!/bin/bash
 echo "$*" >> "$FAKE_S3_LOG"
 if [ "$1 $2" = "s3api head-object" ]; then
@@ -473,6 +476,10 @@ if [ "$1 $2" = "s3api head-object" ]; then
 fi
 if [ "$1 $2" = "s3 cp" ]; then
   src="$FAKE_S3/${3#s3://}"
+  if [ -f "$src.fail" ]; then
+    echo "download failed: Connection was closed before we received a valid response" >&2
+    exit 1
+  fi
   if [ -f "$src" ]; then cp "$src" "$4"; exit $?; fi
   echo "fatal error: An error occurred (404) when calling the HeadObject operation" >&2
   exit 1
@@ -644,6 +651,98 @@ class TestPruneLocalRinexMonthFoldersAndCap(ShellDatesTestCase):
         self.assertEqual(self.left(), [])
         self.assertIn("Pruned locally: 2", r.stdout)
         self.assertNotIn("[later]", r.stdout)
+
+    def test_only_downloads_count_toward_the_cap(self) -> None:
+        # The four oldest cost no download: two are not in S3 at all and
+        # two are there at the wrong size. They must not use up the cap.
+        missing = [self.local(f"2026090{d}") for d in (1, 2)]
+        short = [self.local(f"2026090{d}") for d in (3, 4)]
+        for name in short:
+            self.upload(name, data=b"short")
+        good = self.seven_uploaded()
+        r = self.prune("--execute")
+        self.assertEqual(self.lines(r, "[verifying]"), good[:5])
+        self.assertEqual(self.lines(r, "[later]"), good[5:])
+        self.assertEqual(self.lines(r, "[KEEP]"), missing + short)
+        for name in missing:
+            self.assertIn(f"[KEEP] {name} -- NOT found in S3", r.stdout)
+        for name in short:
+            self.assertIn(f"[KEEP] {name} -- size mismatch", r.stdout)
+        self.assertEqual(self.left(), sorted(missing + short + good[5:]))
+        self.assertIn("Pruned locally: 5", r.stdout)
+        self.assertIn("NOT pruned (not found in S3): 2", r.stdout)
+        self.assertIn("NOT pruned (verification failed): 2", r.stdout)
+        self.assertIn("Deferred to a later run (cap of 5 downloads reached): 2", r.stdout)
+        self.assertEqual(len([c for c in self.calls() if c.startswith("s3 cp")]), 5)
+
+    def test_a_failed_download_counts_toward_the_cap(self) -> None:
+        names = self.seven_uploaded()
+        (self.s3 / "bucket" / f"{self.key(names[0])}.fail").write_text("")
+        r = self.prune("--execute")
+        self.assertIn(f"[verifying] {names[0]} against s3://bucket/{self.key(names[0])} ... "
+                      "FAILED to download from S3 -- not pruned", r.stdout)
+        self.assertEqual(self.lines(r, "[verifying]"), names[:5])
+        self.assertEqual(self.lines(r, "[later]"), names[5:])
+        self.assertEqual(self.left(), [names[0], *names[5:]])
+        self.assertIn("Pruned locally: 4", r.stdout)
+        self.assertIn("NOT pruned (verification failed): 1", r.stdout)
+        self.assertEqual(len([c for c in self.calls() if c.startswith("s3 cp")]), 5)
+        # remembered, so the next run tries it after the others
+        self.assertEqual((self.proj / "logs" / "prune_verify_failed.txt").read_text(),
+                         f"1 {names[0]}\n")
+        r = self.prune("--execute")
+        self.assertEqual(self.lines(r, "[verifying]"), [*names[5:], names[0]])
+
+    def test_archives_that_keep_failing_do_not_hold_up_the_rest(self) -> None:
+        # The five oldest have an S3 copy of the right size with one byte
+        # different, which s3SyncRinex.sh never re-sends (it compares
+        # sizes only): each check costs a download and fails, every run.
+        bad = [self.local(f"2026090{d}") for d in range(1, 6)]
+        for name in bad:
+            self.upload(name, data=b"X" + (self.proj / "rinex" / name).read_bytes()[1:])
+        good = [self.local(f"2026100{d}") for d in (1, 2)]
+        for name in good:
+            self.upload(name)
+        failed_list = self.proj / "logs" / "prune_verify_failed.txt"
+
+        # run 1: oldest first, so the bad ones use the whole cap
+        r = self.prune("--execute")
+        self.assertEqual(self.lines(r, "[verifying]"), bad)
+        self.assertEqual(r.stdout.count("CHECKSUM MISMATCH -- not pruned"), 5)
+        self.assertEqual(self.lines(r, "[later]"), good)
+        self.assertIn("Pruned locally: 0", r.stdout)
+        self.assertEqual(failed_list.read_text(), "".join(f"1 {n}\n" for n in bad))
+
+        # run 2: they now go after the others, so the good ones are pruned
+        r = self.prune("--execute")
+        self.assertEqual(self.lines(r, "[verifying]"), good + bad[:3])
+        self.assertEqual(self.lines(r, "[later]"), bad[3:])
+        self.assertIn(f"[later] {bad[3]} -- verification cap reached (5 this run); "
+                      "a later run checks it (its last download check failed)", r.stdout)
+        self.assertIn("Pruned locally: 2", r.stdout)
+        self.assertEqual(self.left(), bad)
+        self.assertNotIn("[!!]", r.stdout)
+
+        # run 3: fewest failures first, so the two that waited go first;
+        # the other three have now failed 3 times in a row and are flagged
+        r = self.prune("--execute")
+        self.assertEqual(self.lines(r, "[verifying]"), bad[3:] + bad[:3])
+        self.assertEqual(self.lines(r, "[!!]"), bad[:3])
+        self.assertIn(f"[!!] {bad[0]} has now failed its download check 3 times in a row",
+                      r.stdout)
+        self.assertIn("Failed their download check 3 or more times in a row: 3", r.stdout)
+        self.assertEqual(self.left(), bad)                  # never deleted on doubt
+        self.assertEqual(failed_list.read_text(),
+                         "".join(f"2 {n}\n" for n in bad[3:])
+                         + "".join(f"3 {n}\n" for n in bad[:3]))
+
+        # once its S3 copy is put right, it is verified, pruned and forgotten
+        self.upload(bad[0])
+        r = self.prune("--execute")
+        self.assertIn(f"[verifying] {bad[0]} against s3://bucket/{self.key(bad[0])} ... "
+                      "verified (", r.stdout)
+        self.assertEqual(self.left(), bad[1:])
+        self.assertNotIn(bad[0], failed_list.read_text())
 
     def test_cap_takes_the_oldest_by_date_not_by_name(self) -> None:
         newer = self.local("20261009", prefix="aux_")     # sorts first by name

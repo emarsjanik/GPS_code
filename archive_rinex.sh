@@ -155,7 +155,10 @@ fi
 # deleting it, and refuses to run at all if the sync script uses
 # --delete. It downloads at most 5 archives per run (its
 # --max-verify default) and reports the rest as "[later]"; those
-# are deferred to the next night, not failures.
+# are deferred to the next night, not failures. An archive whose
+# download check fails is tried after the others on later nights,
+# so it cannot hold the cap, and once its check has failed 3 times
+# in a row it is flagged "[!!]" in this log for a look by hand.
 # ----------------------------------------------------------------
 if $DO_PRUNE; then
     log "--- Step 3: prune local archives already in S3 ---"
